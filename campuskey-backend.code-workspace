@@ -1,0 +1,13 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "../campuskey-web"
+		},
+		{
+			"path": "../campuskey-mobile"
+		}
+	]
+}
