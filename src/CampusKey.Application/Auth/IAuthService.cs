@@ -14,6 +14,12 @@ public interface IAuthService
 
     Task<ResendTwoFactorResult> ResendTwoFactorAsync(ResendTwoFactorRequest request, CancellationToken ct = default);
 
+    Task<ForgotPasswordResult> ForgotPasswordAsync(ForgotPasswordRequest request, string resetBaseUrl, string? ipAddress, string? userAgent, CancellationToken ct = default);
+
+    Task<VerifyResetLinkResult> VerifyResetLinkAsync(VerifyResetLinkRequest request, string? ipAddress, string? userAgent, CancellationToken ct = default);
+
+    Task<ResetPasswordResult> ResetPasswordAsync(ResetPasswordRequest request, string? ipAddress, string? userAgent, CancellationToken ct = default);
+
     Task<LoginResult> RefreshAsync(string refreshToken, string? ipAddress, string? userAgent, CancellationToken ct = default);
 
     Task LogoutAsync(string refreshToken, CancellationToken ct = default);
@@ -31,6 +37,8 @@ public interface IAuthService
 public class AuthService : IAuthService
 {
     private const int MaxFailedLogins = 5;
+    private const string PasswordResetLinkPrefix = "pwlink:";
+    private const string LegacyPasswordResetPrefix = "pwreset:";
     private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(15);
 
     private readonly IUserRepository _users;
@@ -187,6 +195,11 @@ public class AuthService : IAuthService
     {
         var now = _clock.GetUtcNow().UtcDateTime;
         var token = request.TwoFactorToken?.Trim() ?? string.Empty;
+        if (IsPasswordResetToken(token))
+        {
+            throw new AppException("INVALID_2FA_TOKEN", "The verification session is invalid or has expired. Please sign in again.", 401);
+        }
+
         var record = await _twoFactor.FindByTokenAsync(token, ct);
 
         if (record is null || record.UsedAtUtc is not null)
@@ -244,6 +257,11 @@ public class AuthService : IAuthService
     {
         var now = _clock.GetUtcNow().UtcDateTime;
         var token = request.TwoFactorToken?.Trim() ?? string.Empty;
+        if (IsPasswordResetToken(token))
+        {
+            throw new AppException("INVALID_2FA_TOKEN", "The verification session is invalid or has expired. Please sign in again.", 401);
+        }
+
         var record = await _twoFactor.FindByTokenAsync(token, ct);
 
         if (record is null || record.UsedAtUtc is not null)
@@ -300,6 +318,209 @@ public class AuthService : IAuthService
 
         return new ResendTwoFactorResult(true, MaskEmail(user.Email), "A new verification code has been sent.");
     }
+
+    public async Task<ForgotPasswordResult> ForgotPasswordAsync(
+        ForgotPasswordRequest request,
+        string resetBaseUrl,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var username = request.Username?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(username))
+        {
+            throw AppException.Validation("USERNAME_REQUIRED", "Enter your username or student registration number.");
+        }
+
+        var user = await _users.FindByUsernameAsync(username, ct);
+        if (user is null)
+        {
+            throw new AppException("ACCOUNT_NOT_FOUND", "No CampusKey account matched that username or registration number.", 404);
+        }
+
+        if (!user.IsActive)
+        {
+            throw new AppException("ACCOUNT_DISABLED", "This account has been disabled. Contact the administrator.", 403);
+        }
+
+        if (user.Role == Role.Student &&
+            (string.IsNullOrWhiteSpace(user.Email) || user.Email.Contains("gmail.com", StringComparison.OrdinalIgnoreCase)))
+        {
+            var reg = (user.StudentProfile?.RegNo ?? user.Username).Trim().ToLowerInvariant();
+            user.Email = reg.StartsWith("bscs", StringComparison.OrdinalIgnoreCase) ? $"{reg}@szabist.pk" : $"bscs{reg}@szabist.pk";
+            user.UpdatedAtUtc = now;
+            _users.Update(user);
+            await _unitOfWork.SaveChangesAsync(ct);
+        }
+
+        if (string.IsNullOrWhiteSpace(user.Email))
+        {
+            throw new AppException("NO_EMAIL_CONFIGURED", "No email address is registered for this account. Please contact your department administrator to reset your password.", 400);
+        }
+
+        var tokenId = Guid.NewGuid().ToString("N");
+        var secretBytes = RandomNumberGenerator.GetBytes(24);
+        var secret = Convert.ToBase64String(secretBytes).Replace('+', '-').Replace('/', '_').TrimEnd('=');
+
+        await _twoFactor.InvalidateAllForUserAsync(user.Id, now, ct);
+
+        await _twoFactor.AddAsync(new TwoFactorCode
+        {
+            UserId = user.Id,
+            CodeHash = _tokens.HashToken(secret),
+            TwoFactorToken = $"{PasswordResetLinkPrefix}{tokenId}",
+            ExpiresAtUtc = now.AddMinutes(15),
+            Attempts = 0,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now,
+        }, ct);
+
+        var resetUrl = $"{resetBaseUrl.TrimEnd('/')}/reset-password?id={Uri.EscapeDataString(tokenId)}&s={Uri.EscapeDataString(secret)}";
+        var email = PasswordResetEmail.CreateResetLink(
+            user.FullName ?? user.Username,
+            user.Email,
+            user.Username,
+            resetUrl);
+        var sent = await _email.TrySendAsync(email, ct);
+        Console.ForegroundColor = sent ? ConsoleColor.Green : ConsoleColor.Yellow;
+        Console.WriteLine($"\n[CAMPUSKEY PASSWORD RESET LINK] {(sent ? "Email sent to" : "Delivery pending for")} {user.Email}.\nLink: {resetUrl}\n");
+        Console.ResetColor();
+
+        await _audit.AddAsync(Audit(user.Id, "auth.password_reset_link_sent", ipAddress, userAgent), ct);
+        await _unitOfWork.SaveChangesAsync(ct);
+
+        var masked = MaskEmail(user.Email);
+        return new ForgotPasswordResult(
+            true,
+            masked,
+            $"We sent a password reset link to {masked}. Open your email and click Reset Password.");
+    }
+
+    public async Task<VerifyResetLinkResult> VerifyResetLinkAsync(
+        VerifyResetLinkRequest request,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var tokenId = request.TokenId?.Trim() ?? string.Empty;
+        var secret = request.Secret?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(tokenId) || string.IsNullOrWhiteSpace(secret))
+        {
+            throw new AppException("INVALID_RESET_LINK", "This password reset link is invalid. Please request a new one from CampusKey.", 401);
+        }
+
+        var record = await _twoFactor.FindByTokenAsync($"{PasswordResetLinkPrefix}{tokenId}", ct);
+        if (record is null || record.UsedAtUtc is not null)
+        {
+            throw new AppException("INVALID_RESET_LINK", "This password reset link has already been used or is no longer valid.", 401);
+        }
+
+        if (record.ExpiresAtUtc <= now)
+        {
+            throw new AppException("RESET_LINK_EXPIRED", "This password reset link has expired. Please request a new reset link from CampusKey.", 401);
+        }
+
+        if (record.Attempts >= 5)
+        {
+            throw new AppException("TOO_MANY_ATTEMPTS", "Too many failed attempts on this reset link. Please request a new link.", 429);
+        }
+
+        if (record.CodeHash != _tokens.HashToken(secret))
+        {
+            record.Attempts += 1;
+            record.UpdatedAtUtc = now;
+            _twoFactor.Update(record);
+            await _audit.AddAsync(Audit(record.UserId, "auth.password_reset_link_invalid", ipAddress, userAgent), ct);
+            await _unitOfWork.SaveChangesAsync(ct);
+
+            throw new AppException("INVALID_RESET_LINK", "This password reset link is invalid. Please request a new one.", 401);
+        }
+
+        var user = record.User;
+        if (user is null || !user.IsActive)
+        {
+            throw new AppException("ACCOUNT_DISABLED", "This account has been disabled. Contact the administrator.", 403);
+        }
+
+        return new VerifyResetLinkResult(true, user.Username, user.FullName, "Reset link verified.");
+    }
+
+    public async Task<ResetPasswordResult> ResetPasswordAsync(
+        ResetPasswordRequest request,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var tokenId = request.TokenId?.Trim() ?? string.Empty;
+        var secret = request.Secret?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(tokenId) || string.IsNullOrWhiteSpace(secret))
+        {
+            throw new AppException("INVALID_RESET_LINK", "This password reset link is invalid. Please request a new one.", 401);
+        }
+
+        var record = await _twoFactor.FindByTokenAsync($"{PasswordResetLinkPrefix}{tokenId}", ct);
+        if (record is null || record.UsedAtUtc is not null)
+        {
+            throw new AppException("INVALID_RESET_LINK", "This password reset link has already been used or is no longer valid.", 401);
+        }
+
+        if (record.ExpiresAtUtc <= now)
+        {
+            throw new AppException("RESET_LINK_EXPIRED", "This password reset link has expired. Please request a new reset link.", 401);
+        }
+
+        if (record.Attempts >= 5)
+        {
+            throw new AppException("TOO_MANY_ATTEMPTS", "Too many failed attempts. Please request a new reset link.", 429);
+        }
+
+        var policyErrors = PasswordPolicy.Validate(request.NewPassword);
+        if (policyErrors.Count > 0)
+        {
+            throw AppException.Validation("WEAK_PASSWORD", "The new password does not meet the policy.", policyErrors);
+        }
+
+        if (record.CodeHash != _tokens.HashToken(secret))
+        {
+            record.Attempts += 1;
+            record.UpdatedAtUtc = now;
+            _twoFactor.Update(record);
+            await _audit.AddAsync(Audit(record.UserId, "auth.password_reset_failed", ipAddress, userAgent), ct);
+            await _unitOfWork.SaveChangesAsync(ct);
+
+            throw new AppException("INVALID_RESET_LINK", "This password reset link is invalid. Please request a new one.", 401);
+        }
+
+        var user = record.User;
+        if (user is null || !user.IsActive)
+        {
+            throw new AppException("ACCOUNT_DISABLED", "This account has been disabled. Contact the administrator.", 403);
+        }
+
+        record.UsedAtUtc = now;
+        record.UpdatedAtUtc = now;
+        _twoFactor.Update(record);
+
+        user.PasswordHash = _passwords.Hash(request.NewPassword);
+        user.MustChangePassword = false;
+        user.FailedLoginCount = 0;
+        user.LockoutEndUtc = null;
+        user.UpdatedAtUtc = now;
+        _users.Update(user);
+
+        await _refreshTokens.RevokeAllForUserAsync(user.Id, now, ct);
+        await _audit.AddAsync(Audit(user.Id, "auth.password_reset_completed", ipAddress, userAgent), ct);
+        await _unitOfWork.SaveChangesAsync(ct);
+
+        return new ResetPasswordResult(true, "Your password has been updated successfully. You can now sign in on CampusKey with your new password.");
+    }
+
+    private static bool IsPasswordResetToken(string token) =>
+        token.StartsWith(PasswordResetLinkPrefix, StringComparison.Ordinal) ||
+        token.StartsWith(LegacyPasswordResetPrefix, StringComparison.Ordinal);
 
     public async Task<LoginResult> RefreshAsync(string refreshToken, string? ipAddress, string? userAgent, CancellationToken ct = default)
     {

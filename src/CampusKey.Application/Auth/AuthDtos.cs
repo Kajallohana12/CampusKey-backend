@@ -8,6 +8,18 @@ public sealed record ResendTwoFactorRequest(string TwoFactorToken);
 
 public sealed record ResendTwoFactorResult(bool Sent, string? MaskedEmail, string? Message);
 
+public sealed record ForgotPasswordRequest(string Username);
+
+public sealed record ForgotPasswordResult(bool Sent, string? MaskedEmail, string Message);
+
+public sealed record VerifyResetLinkRequest(string TokenId, string Secret);
+
+public sealed record VerifyResetLinkResult(bool Valid, string? Username, string? FullName, string Message);
+
+public sealed record ResetPasswordRequest(string TokenId, string Secret, string NewPassword);
+
+public sealed record ResetPasswordResult(bool Reset, string Message);
+
 public sealed record ChangePasswordRequest(string CurrentPassword, string NewPassword);
 
 public sealed record RefreshRequest(string RefreshToken);

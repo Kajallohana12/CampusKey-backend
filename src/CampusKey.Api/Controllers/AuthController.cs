@@ -2,6 +2,7 @@ using System.Security.Claims;
 using CampusKey.Application.Auth;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace CampusKey.Api.Controllers;
 
@@ -30,6 +31,36 @@ public class AuthController : ApiControllerBase
     [AllowAnonymous]
     public async Task<ActionResult<ResendTwoFactorResult>> ResendTwoFactor(ResendTwoFactorRequest request, CancellationToken ct) =>
         Ok(await _auth.ResendTwoFactorAsync(request, ct));
+
+    /// <summary>Sends a secure password reset link to the user's registered university email.</summary>
+    [HttpPost("forgot-password")]
+    [AllowAnonymous]
+    [EnableRateLimiting("AuthPasswordReset")]
+    public async Task<ActionResult<ForgotPasswordResult>> ForgotPassword(ForgotPasswordRequest request, CancellationToken ct) =>
+        Ok(await _auth.ForgotPasswordAsync(request, ResolveResetBaseUrl(), ClientIp, ClientUserAgent, ct));
+
+    /// <summary>Verifies that an email password reset link is valid and not expired.</summary>
+    [HttpPost("verify-reset-link")]
+    [AllowAnonymous]
+    [EnableRateLimiting("AuthPasswordReset")]
+    public async Task<ActionResult<VerifyResetLinkResult>> VerifyResetLink(VerifyResetLinkRequest request, CancellationToken ct) =>
+        Ok(await _auth.VerifyResetLinkAsync(request, ClientIp, ClientUserAgent, ct));
+
+    /// <summary>Completes password reset using the email link token and revokes all prior sessions.</summary>
+    [HttpPost("reset-password")]
+    [AllowAnonymous]
+    [EnableRateLimiting("AuthPasswordReset")]
+    public async Task<ActionResult<ResetPasswordResult>> ResetPassword(ResetPasswordRequest request, CancellationToken ct) =>
+        Ok(await _auth.ResetPasswordAsync(request, ClientIp, ClientUserAgent, ct));
+
+    private string ResolveResetBaseUrl()
+    {
+        var host = Request.Host.Value;
+        var isLocal = Request.Host.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)
+            || Request.Host.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase);
+        var scheme = isLocal ? Request.Scheme : "https";
+        return $"{scheme}://{host}";
+    }
 
     /// <summary>Rotates the refresh token. Reuse of an old token revokes the whole session family.</summary>
     [HttpPost("refresh")]
