@@ -111,8 +111,11 @@ public class AuthService : IAuthService
             throw new AppException("INVALID_CREDENTIALS", "Invalid username or password.", 401);
         }
 
-        // Two-factor authentication for students
-        if (user.Role == Role.Student)
+        // Two-factor authentication for students. Skip 2FA during forced first-time
+        // password change; PasswordChangeRequiredMiddleware restricts that session
+        // strictly to /change-password, after which the student signs in again with
+        // their new password and completes 2FA OTP.
+        if (user.Role == Role.Student && !user.MustChangePassword)
         {
             // Route OTP to student's SZABIST ID email
             if (string.IsNullOrWhiteSpace(user.Email) || user.Email.Contains("gmail.com", StringComparison.OrdinalIgnoreCase))
