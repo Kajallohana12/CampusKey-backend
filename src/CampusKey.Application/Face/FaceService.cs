@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json;
 using CampusKey.Application.Abstractions;
 using CampusKey.Application.Common;
 using CampusKey.Domain.Entities;
@@ -28,6 +29,33 @@ public interface IFaceService
 
     Task<IReadOnlyList<FaceAttemptDto>> GetRecentAttemptsAsync(
         Guid userId,
+        CancellationToken ct = default);
+
+    Task<FaceReenrollmentRequestDto> RequestReenrollmentAsync(
+        Guid studentUserId,
+        CreateFaceReenrollmentRequest request,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default);
+
+    Task<IReadOnlyList<FaceReenrollmentRequestDto>> ListReenrollmentRequestsAsync(
+        string? status,
+        Guid reviewerId,
+        CancellationToken ct = default);
+
+    Task<FaceReenrollmentRequestDto> ApproveReenrollmentAsync(
+        Guid studentUserId,
+        Guid reviewerId,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default);
+
+    Task<FaceReenrollmentRequestDto> RejectReenrollmentAsync(
+        Guid studentUserId,
+        RejectFaceReenrollmentRequest request,
+        Guid reviewerId,
+        string? ipAddress,
+        string? userAgent,
         CancellationToken ct = default);
 }
 
@@ -85,6 +113,10 @@ public sealed class FaceService : IFaceService
             userId, now.AddHours(-24), ct);
         var failedInWindow = await _face.CountFailedAttemptsAsync(
             userId, now.AddMinutes(-_options.FailureWindowMinutes), ct);
+        var reenrollSetting = await _face.GetReenrollmentSettingAsync(userId, ct);
+        var reenrollRecord = DeserializeReenrollment(reenrollSetting);
+        var canReenroll = embedding is not null &&
+            string.Equals(reenrollRecord?.Status, "Approved", StringComparison.OrdinalIgnoreCase);
 
         return new FaceStatusResponse(
             embedding is not null,
@@ -98,7 +130,9 @@ public sealed class FaceService : IFaceService
             failedInWindow >= _options.MaxFailedAttempts,
             lastAttempt?.CreatedAtUtc,
             lastAttempt?.Success,
-            lastAttempt?.FailureReason);
+            lastAttempt?.FailureReason,
+            canReenroll,
+            reenrollRecord is null ? null : MapReenrollment(reenrollRecord));
     }
 
     public async Task<FaceChallengeResponse> IssueChallengeAsync(
@@ -157,6 +191,24 @@ public sealed class FaceService : IFaceService
                 "Explicit consent is required before a face embedding can be stored.");
         }
 
+        // Enforce one-time enrollment: once a student has an active face profile,
+        // re-enrollment requires an Approved administrator request.
+        var previous = await _face.GetActiveEmbeddingAsync(userId, ct);
+        SystemSetting? reenrollSetting = null;
+        FaceReenrollmentRecord? reenrollRecord = null;
+        if (previous is not null)
+        {
+            reenrollSetting = await _face.GetReenrollmentSettingAsync(userId, ct);
+            reenrollRecord = DeserializeReenrollment(reenrollSetting);
+            if (!string.Equals(reenrollRecord?.Status, "Approved", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new AppException(
+                    "FACE_REENROLL_APPROVAL_REQUIRED",
+                    "Your face is already enrolled. Submit a face re-enrollment request and wait for administrator approval before enrolling again.",
+                    403);
+            }
+        }
+
         await ConsumeChallengeAsync(userId, request.ChallengeNonce, now, ct);
         var bytes = DecodeImage(request.ImageBase64);
         FaceAnalysisResult result;
@@ -174,7 +226,6 @@ public sealed class FaceService : IFaceService
 
         // Deactivating the old embedding and storing the replacement must be
         // atomic, otherwise a failure in between leaves the student unenrolled.
-        var previous = await _face.GetActiveEmbeddingAsync(userId, ct);
         if (previous is not null)
         {
             previous.IsActive = false;
@@ -201,19 +252,33 @@ public sealed class FaceService : IFaceService
         };
 
         await _face.AddEmbeddingAsync(embedding, ct);
+
+        if (previous is not null && reenrollSetting is not null && reenrollRecord is not null)
+        {
+            var completed = reenrollRecord with
+            {
+                Status = "Completed",
+                CompletedAtUtc = now,
+            };
+            reenrollSetting.Value = JsonSerializer.Serialize(completed);
+            reenrollSetting.UpdatedAtUtc = now;
+            _face.UpdateReenrollmentSetting(reenrollSetting);
+        }
+
         await _notifications.AddAsync(new Notification
         {
             UserId = userId,
-            Title = "Face enrolled",
-            Body = "Your CampusKey face profile is active. You can now verify your identity "
-                + "for the digital card and campus services.",
+            Title = previous is not null ? "Face re-enrolled" : "Face enrolled",
+            Body = previous is not null
+                ? "Your approved face re-enrollment is complete. Future re-enrollments will require a new administrator request."
+                : "Your CampusKey face profile is active. You can now verify your identity for the digital card and campus services.",
             Type = NotificationType.Approval,
             CreatedAtUtc = now,
             UpdatedAtUtc = now,
         }, ct);
         await _audit.AddAsync(Audit(
             student.Id,
-            "face.registered",
+            previous is not null ? "face.reenrolled" : "face.registered",
             embedding.Id,
             ipAddress,
             userAgent,
@@ -328,7 +393,233 @@ public sealed class FaceService : IFaceService
             Math.Round(result.QualityScore, 4),
             failure,
             purpose.ToString(),
-            now);
+            now,
+            DescribeFailureReason(failure));
+    }
+
+    public async Task<FaceReenrollmentRequestDto> RequestReenrollmentAsync(
+        Guid studentUserId,
+        CreateFaceReenrollmentRequest request,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var student = await LoadStudentAsync(studentUserId, ct);
+
+        var hasActiveFace = await _face.HasActiveEmbeddingAsync(studentUserId, ct);
+        if (!hasActiveFace)
+        {
+            throw AppException.Conflict(
+                "FACE_NOT_REGISTERED",
+                "You have not enrolled your face yet. Enroll your face directly before requesting re-enrollment.");
+        }
+
+        var existingSetting = await _face.GetReenrollmentSettingAsync(studentUserId, ct);
+        var existingRecord = DeserializeReenrollment(existingSetting);
+        if (string.Equals(existingRecord?.Status, "Pending", StringComparison.OrdinalIgnoreCase))
+        {
+            throw AppException.Conflict(
+                "FACE_REENROLL_ALREADY_PENDING",
+                "You already have a pending face re-enrollment request waiting for administrator review.");
+        }
+
+        if (string.Equals(existingRecord?.Status, "Approved", StringComparison.OrdinalIgnoreCase))
+        {
+            throw AppException.Conflict(
+                "FACE_REENROLL_ALREADY_APPROVED",
+                "Your face re-enrollment request is already approved. You can re-enroll your face now.");
+        }
+
+        var cleanReason = Truncate(request.Reason?.Trim(), 300);
+        var nextRecord = new FaceReenrollmentRecord(
+            Guid.NewGuid(),
+            student.Id,
+            student.FullName ?? student.Username,
+            student.StudentProfile?.RegNo ?? student.Username,
+            student.DepartmentId ?? student.StudentProfile?.DepartmentId,
+            student.Department?.Name ?? student.StudentProfile?.Department?.Name,
+            "Pending",
+            string.IsNullOrWhiteSpace(cleanReason) ? null : cleanReason,
+            now,
+            null,
+            null,
+            null,
+            null,
+            null);
+
+        if (existingSetting is null)
+        {
+            await _face.AddReenrollmentSettingAsync(new SystemSetting
+            {
+                Key = $"face-reenroll:{student.Id:N}",
+                Value = JsonSerializer.Serialize(nextRecord),
+                Description = $"Face re-enrollment request for {nextRecord.RegNo}",
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+            }, ct);
+        }
+        else
+        {
+            existingSetting.Value = JsonSerializer.Serialize(nextRecord);
+            existingSetting.Description = $"Face re-enrollment request for {nextRecord.RegNo}";
+            existingSetting.UpdatedAtUtc = now;
+            _face.UpdateReenrollmentSetting(existingSetting);
+        }
+
+        await _audit.AddAsync(Audit(
+            student.Id,
+            "face.reenroll.requested",
+            nextRecord.Id,
+            ipAddress,
+            userAgent,
+            now), ct);
+        await _unitOfWork.SaveChangesAsync(ct);
+
+        return MapReenrollment(nextRecord);
+    }
+
+    public async Task<IReadOnlyList<FaceReenrollmentRequestDto>> ListReenrollmentRequestsAsync(
+        string? status,
+        Guid reviewerId,
+        CancellationToken ct = default)
+    {
+        var reviewer = await LoadReviewerAsync(reviewerId, ct);
+        var settings = await _face.ListReenrollmentSettingsAsync(ct);
+
+        var items = settings
+            .Select(DeserializeReenrollment)
+            .Where(r => r is not null)
+            .Select(r => r!)
+            .Where(r => reviewer.Role == Role.SuperAdmin || r.DepartmentId == reviewer.DepartmentId)
+            .Where(r => string.IsNullOrWhiteSpace(status) ||
+                string.Equals(r.Status, status.Trim(), StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(r => r.RequestedAtUtc)
+            .Select(MapReenrollment)
+            .ToList();
+
+        return items;
+    }
+
+    public async Task<FaceReenrollmentRequestDto> ApproveReenrollmentAsync(
+        Guid studentUserId,
+        Guid reviewerId,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var reviewer = await LoadReviewerAsync(reviewerId, ct);
+        var setting = await _face.GetReenrollmentSettingAsync(studentUserId, ct);
+        var record = DeserializeReenrollment(setting)
+            ?? throw AppException.NotFound("Face re-enrollment request");
+
+        EnsureDepartmentScope(reviewer, record.DepartmentId);
+
+        if (!string.Equals(record.Status, "Pending", StringComparison.OrdinalIgnoreCase))
+        {
+            throw AppException.Conflict(
+                "FACE_REENROLL_NOT_PENDING",
+                $"This request is already {record.Status.ToLowerInvariant()}.");
+        }
+
+        var updated = record with
+        {
+            Status = "Approved",
+            ReviewedByUserId = reviewer.Id,
+            ReviewedByName = reviewer.FullName ?? reviewer.Username,
+            ReviewedAtUtc = now,
+            RejectionReason = null,
+        };
+
+        setting!.Value = JsonSerializer.Serialize(updated);
+        setting.UpdatedAtUtc = now;
+        _face.UpdateReenrollmentSetting(setting);
+
+        await _notifications.AddAsync(new Notification
+        {
+            UserId = studentUserId,
+            Title = "Face re-enrollment approved",
+            Body = "Your administrator approved your face re-enrollment request. Open Face Verification to enroll your face again.",
+            Type = NotificationType.Approval,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now,
+        }, ct);
+        await _audit.AddAsync(Audit(
+            reviewer.Id,
+            "face.reenroll.approved",
+            updated.Id,
+            ipAddress,
+            userAgent,
+            now), ct);
+        await _unitOfWork.SaveChangesAsync(ct);
+
+        return MapReenrollment(updated);
+    }
+
+    public async Task<FaceReenrollmentRequestDto> RejectReenrollmentAsync(
+        Guid studentUserId,
+        RejectFaceReenrollmentRequest request,
+        Guid reviewerId,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default)
+    {
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var reviewer = await LoadReviewerAsync(reviewerId, ct);
+        var setting = await _face.GetReenrollmentSettingAsync(studentUserId, ct);
+        var record = DeserializeReenrollment(setting)
+            ?? throw AppException.NotFound("Face re-enrollment request");
+
+        EnsureDepartmentScope(reviewer, record.DepartmentId);
+
+        if (!string.Equals(record.Status, "Pending", StringComparison.OrdinalIgnoreCase))
+        {
+            throw AppException.Conflict(
+                "FACE_REENROLL_NOT_PENDING",
+                $"This request is already {record.Status.ToLowerInvariant()}.");
+        }
+
+        var reason = Truncate(request.Reason?.Trim(), 300);
+        if (string.IsNullOrWhiteSpace(reason))
+        {
+            throw AppException.Validation(
+                "REJECTION_REASON_REQUIRED",
+                "Provide a clear reason for rejecting the face re-enrollment request.");
+        }
+
+        var updated = record with
+        {
+            Status = "Rejected",
+            ReviewedByUserId = reviewer.Id,
+            ReviewedByName = reviewer.FullName ?? reviewer.Username,
+            ReviewedAtUtc = now,
+            RejectionReason = reason,
+        };
+
+        setting!.Value = JsonSerializer.Serialize(updated);
+        setting.UpdatedAtUtc = now;
+        _face.UpdateReenrollmentSetting(setting);
+
+        await _notifications.AddAsync(new Notification
+        {
+            UserId = studentUserId,
+            Title = "Face re-enrollment rejected",
+            Body = $"Your face re-enrollment request was rejected: {reason}",
+            Type = NotificationType.Rejection,
+            CreatedAtUtc = now,
+            UpdatedAtUtc = now,
+        }, ct);
+        await _audit.AddAsync(Audit(
+            reviewer.Id,
+            "face.reenroll.rejected",
+            updated.Id,
+            ipAddress,
+            userAgent,
+            now), ct);
+        await _unitOfWork.SaveChangesAsync(ct);
+
+        return MapReenrollment(updated);
     }
 
     public async Task<IReadOnlyList<FaceAttemptDto>> GetRecentAttemptsAsync(
@@ -435,7 +726,7 @@ public sealed class FaceService : IFaceService
         {
             throw new AppException(
                 "FACE_LIVENESS_FAILED",
-                "The liveness check did not pass. Use a live camera image in good light and try again.",
+                "Static photo, printed image, or screen replay detected. Anti-spoofing requires a live person directly in front of the camera.",
                 422,
                 new
                 {
@@ -448,7 +739,7 @@ public sealed class FaceService : IFaceService
         {
             throw new AppException(
                 "FACE_QUALITY_LOW",
-                "The face image is too small or blurry. Move closer to the camera and retry.",
+                "The face image is too blurry, dark, or far from the camera. Move closer in clear lighting and hold steady.",
                 422,
                 new
                 {
@@ -573,6 +864,97 @@ public sealed class FaceService : IFaceService
 
     private static string? Truncate(string? value, int maxLength) =>
         value is null || value.Length <= maxLength ? value : value[..maxLength];
+
+    private static string? DescribeFailureReason(string? failureReason) =>
+        failureReason switch
+        {
+            "LIVENESS_FAILED" =>
+                "Static photo, printed image, or screen replay detected. Anti-spoofing rejected this capture — please hold a live face directly in front of the camera.",
+            "LOW_QUALITY" =>
+                "The captured face image is too blurry, dark, or small. Move closer to the camera, hold steady, and use even lighting.",
+            "FACE_MISMATCH" =>
+                "Live face does not match your enrolled CampusKey profile. Make sure only the registered student is in front of the camera.",
+            _ => null,
+        };
+
+    private async Task<User> LoadReviewerAsync(Guid reviewerId, CancellationToken ct)
+    {
+        var reviewer = await _users.GetByIdAsync(reviewerId, ct)
+            ?? throw AppException.NotFound("Administrator");
+
+        if (!reviewer.IsActive)
+        {
+            throw AppException.Forbidden("Your administrator account is not active.");
+        }
+
+        if (reviewer.Role is not (Role.SuperAdmin or Role.DepartmentAdmin))
+        {
+            throw AppException.Forbidden("Only Super Admins and Department Admins can manage face re-enrollment requests.");
+        }
+
+        return reviewer;
+    }
+
+    private static void EnsureDepartmentScope(User reviewer, Guid? studentDepartmentId)
+    {
+        if (reviewer.Role == Role.SuperAdmin)
+        {
+            return;
+        }
+
+        if (reviewer.DepartmentId is null || studentDepartmentId != reviewer.DepartmentId)
+        {
+            throw AppException.Forbidden("Department Admins can only review students in their own department.");
+        }
+    }
+
+    private static FaceReenrollmentRecord? DeserializeReenrollment(SystemSetting? setting)
+    {
+        if (setting is null || string.IsNullOrWhiteSpace(setting.Value))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<FaceReenrollmentRecord>(setting.Value);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static FaceReenrollmentRequestDto MapReenrollment(FaceReenrollmentRecord r) => new(
+        r.Id,
+        r.StudentUserId,
+        r.StudentName,
+        r.RegNo,
+        r.DepartmentId,
+        r.DepartmentName,
+        r.Status,
+        r.Reason,
+        r.RequestedAtUtc,
+        r.ReviewedByName,
+        r.ReviewedAtUtc,
+        r.RejectionReason,
+        r.CompletedAtUtc);
+
+    private sealed record FaceReenrollmentRecord(
+        Guid Id,
+        Guid StudentUserId,
+        string StudentName,
+        string RegNo,
+        Guid? DepartmentId,
+        string? DepartmentName,
+        string Status,
+        string? Reason,
+        DateTime RequestedAtUtc,
+        Guid? ReviewedByUserId,
+        string? ReviewedByName,
+        DateTime? ReviewedAtUtc,
+        string? RejectionReason,
+        DateTime? CompletedAtUtc);
 
     private static AuditLog Audit(
         Guid? userId,

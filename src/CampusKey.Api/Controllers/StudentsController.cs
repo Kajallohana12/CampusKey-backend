@@ -37,6 +37,15 @@ public class StudentsController : ApiControllerBase
         return Created($"/api/v1/students/{result.Student.Id}", result);
     }
 
+    /// <summary>Bulk import students from CSV/Excel rows, skipping duplicates while creating all remaining valid students.</summary>
+    [HttpPost("bulk")]
+    [Authorize(Policy = Policies.StudentCardManagers)]
+    public async Task<ActionResult<BulkImportStudentsResult>> BulkCreate(
+        BulkImportStudentsRequest request,
+        CancellationToken ct) =>
+        Ok(await _students.BulkCreateAsync(
+            request, CurrentUserId, ClientIp, ClientUserAgent, ct));
+
     /// <summary>Generate a new one-time temporary password for an existing student.</summary>
     [HttpPost("{id:guid}/reset-credentials")]
     [Authorize(Policy = Policies.StudentCardManagers)]

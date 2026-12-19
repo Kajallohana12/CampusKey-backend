@@ -39,4 +39,17 @@ public interface IFaceRepository
         Guid userId,
         int limit,
         CancellationToken ct = default);
+
+    Task<SystemSetting?> GetReenrollmentSettingAsync(
+        Guid userId,
+        CancellationToken ct = default);
+
+    Task<IReadOnlyList<SystemSetting>> ListReenrollmentSettingsAsync(
+        CancellationToken ct = default);
+
+    Task AddReenrollmentSettingAsync(
+        SystemSetting setting,
+        CancellationToken ct = default);
+
+    void UpdateReenrollmentSetting(SystemSetting setting);
 }

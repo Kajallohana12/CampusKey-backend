@@ -52,3 +52,40 @@ public sealed record ResetStudentCredentialsResult(
     string Username,
     string TemporaryPassword,
     bool EmailSent = false);
+
+public sealed record BulkImportStudentRowRequest(
+    int RowNumber,
+    string FullName,
+    string RegNo,
+    Guid? DepartmentId = null,
+    string? DepartmentCode = null,
+    string? Program = null,
+    string? Batch = null,
+    int? Semester = null,
+    string? Email = null,
+    string? Phone = null);
+
+public sealed record BulkImportStudentsRequest(
+    Guid? DefaultDepartmentId,
+    IReadOnlyList<BulkImportStudentRowRequest> Students,
+    bool SendEmails = true);
+
+public sealed record BulkImportStudentRowResult(
+    int RowNumber,
+    string FullName,
+    string RegNo,
+    string? Email,
+    string? DepartmentName,
+    string Status,
+    string? ErrorCode,
+    string? Message,
+    Guid? StudentId = null,
+    string? TemporaryPassword = null,
+    bool EmailSent = false);
+
+public sealed record BulkImportStudentsResult(
+    int TotalRows,
+    int CreatedCount,
+    int DuplicateCount,
+    int ErrorCount,
+    IReadOnlyList<BulkImportStudentRowResult> Results);

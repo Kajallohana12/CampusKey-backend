@@ -25,6 +25,13 @@ public interface IStudentAccountService
         string? ipAddress,
         string? userAgent,
         CancellationToken ct = default);
+
+    Task<BulkImportStudentsResult> BulkCreateAsync(
+        BulkImportStudentsRequest request,
+        Guid administratorId,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default);
 }
 
 /// <summary>
@@ -315,6 +322,353 @@ public class StudentAccountService : IStudentAccountService
             emailSent);
     }
 
+    public async Task<BulkImportStudentsResult> BulkCreateAsync(
+        BulkImportStudentsRequest request,
+        Guid administratorId,
+        string? ipAddress,
+        string? userAgent,
+        CancellationToken ct = default)
+    {
+        if (request.Students is null || request.Students.Count == 0)
+        {
+            throw AppException.Validation("EMPTY_IMPORT", "The uploaded file does not contain any student rows.");
+        }
+
+        if (request.Students.Count > 500)
+        {
+            throw AppException.Validation("IMPORT_LIMIT_EXCEEDED", "You can import at most 500 students per file.");
+        }
+
+        var now = _clock.GetUtcNow().UtcDateTime;
+        var administrator = await LoadAdministratorAsync(administratorId, ct);
+        var activeDepartments = await _departments.ListActiveAsync(ct);
+
+        var departmentsById = activeDepartments.ToDictionary(d => d.Id);
+        var departmentsByCode = activeDepartments
+            .GroupBy(d => d.Code.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+        var departmentsByName = activeDepartments
+            .GroupBy(d => d.Name.Trim(), StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+
+        Department? adminDepartment = null;
+        if (administrator.Role == Role.DepartmentAdmin)
+        {
+            var adminDepartmentId = administrator.DepartmentId
+                ?? throw AppException.Forbidden("Your account is not assigned to a department.");
+            if (!departmentsById.TryGetValue(adminDepartmentId, out adminDepartment))
+            {
+                throw AppException.Validation("INVALID_DEPARTMENT", "Your assigned department is not active.");
+            }
+        }
+
+        Department? defaultDepartment = null;
+        if (administrator.Role == Role.SuperAdmin
+            && request.DefaultDepartmentId is { } defId
+            && defId != Guid.Empty)
+        {
+            departmentsById.TryGetValue(defId, out defaultDepartment);
+        }
+
+        var seenRegNos = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var seenEmails = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var results = new List<BulkImportStudentRowResult>(request.Students.Count);
+        var createdEntries = new List<(int ResultIndex, string FullName, string? Email, string Username, string TemporaryPassword)>();
+
+        var createdCount = 0;
+        var duplicateCount = 0;
+        var errorCount = 0;
+
+        for (var i = 0; i < request.Students.Count; i++)
+        {
+            var row = request.Students[i];
+            var rowNumber = row.RowNumber > 0 ? row.RowNumber : i + 2;
+            var fullName = Clean(row.FullName) ?? string.Empty;
+            var regNo = (Clean(row.RegNo) ?? string.Empty).ToUpperInvariant();
+            var email = Clean(row.Email)?.ToLowerInvariant();
+            var phone = Clean(row.Phone);
+            var program = Clean(row.Program);
+            var batch = Clean(row.Batch);
+            var deptCodeOrName = Clean(row.DepartmentCode);
+
+            if (fullName.Length is < 3 or > 160)
+            {
+                errorCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, deptCodeOrName,
+                    "Error", "INVALID_FULL_NAME", "Full name must be between 3 and 160 characters."));
+                continue;
+            }
+
+            if (regNo.Length is < 3 or > 32)
+            {
+                errorCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, deptCodeOrName,
+                    "Error", "INVALID_REG_NO", "Registration number must be between 3 and 32 characters."));
+                continue;
+            }
+
+            if (email is { Length: > 160 } || (email is not null && !email.Contains('@')))
+            {
+                errorCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, deptCodeOrName,
+                    "Error", "INVALID_EMAIL", "Enter a valid email address."));
+                continue;
+            }
+
+            if (phone is { Length: > 32 })
+            {
+                errorCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, deptCodeOrName,
+                    "Error", "INVALID_PHONE", "Phone number is too long (max 32 characters)."));
+                continue;
+            }
+
+            if (program is { Length: > 128 } || batch is { Length: > 32 })
+            {
+                errorCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, deptCodeOrName,
+                    "Error", "INVALID_PROGRAM", "Program or batch value is too long."));
+                continue;
+            }
+
+            if (row.Semester is < 1 or > 16)
+            {
+                errorCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, deptCodeOrName,
+                    "Error", "INVALID_SEMESTER", "Semester must be between 1 and 16."));
+                continue;
+            }
+
+            Department? department = null;
+            string? deptError = null;
+            if (administrator.Role == Role.DepartmentAdmin)
+            {
+                department = adminDepartment;
+                if (row.DepartmentId is { } reqDeptId && reqDeptId != Guid.Empty && reqDeptId != adminDepartment!.Id)
+                {
+                    deptError = "Department Admins can only add students in their own department.";
+                }
+                else if (deptCodeOrName is not null && !MatchesDepartmentText(deptCodeOrName, adminDepartment!))
+                {
+                    deptError = $"Department '{deptCodeOrName}' is outside your assigned department ({adminDepartment!.Code}).";
+                }
+            }
+            else
+            {
+                if (row.DepartmentId is { } reqDeptId && reqDeptId != Guid.Empty)
+                {
+                    departmentsById.TryGetValue(reqDeptId, out department);
+                }
+                else if (deptCodeOrName is not null)
+                {
+                    department = ResolveDepartmentByText(deptCodeOrName, departmentsByCode, departmentsByName)
+                        ?? defaultDepartment;
+                }
+                else
+                {
+                    department = defaultDepartment;
+                }
+
+                if (department is null)
+                {
+                    deptError = deptCodeOrName is not null
+                        ? $"Unknown or inactive department '{deptCodeOrName}'."
+                        : "Department is required (set a default department or include a Department column).";
+                }
+            }
+
+            if (deptError is not null || department is null)
+            {
+                errorCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, deptCodeOrName,
+                    "Error", "INVALID_DEPARTMENT", deptError ?? "Invalid department."));
+                continue;
+            }
+
+            if (seenRegNos.TryGetValue(regNo, out var firstRegRow))
+            {
+                duplicateCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, department.Name,
+                    "Duplicate", "DUPLICATE_IN_FILE_REG_NO",
+                    $"Duplicate registration number in file (same as row {firstRegRow}) — skipped."));
+                continue;
+            }
+
+            if (email is not null && seenEmails.TryGetValue(email, out var firstEmailRow))
+            {
+                duplicateCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, department.Name,
+                    "Duplicate", "DUPLICATE_IN_FILE_EMAIL",
+                    $"Duplicate email address in file (same as row {firstEmailRow}) — skipped."));
+                continue;
+            }
+
+            if (await _users.UsernameExistsAsync(regNo, ct))
+            {
+                duplicateCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, department.Name,
+                    "Duplicate", "REG_NO_IN_USE",
+                    "Duplicate registration number — already registered in CampusKey. Skipped."));
+                continue;
+            }
+
+            if (email is not null && await _users.EmailExistsAsync(email, ct))
+            {
+                duplicateCount++;
+                results.Add(new BulkImportStudentRowResult(
+                    rowNumber, fullName, regNo, email, department.Name,
+                    "Duplicate", "EMAIL_IN_USE",
+                    "Duplicate email address — already registered in CampusKey. Skipped."));
+                continue;
+            }
+
+            seenRegNos[regNo] = rowNumber;
+            if (email is not null)
+            {
+                seenEmails[email] = rowNumber;
+            }
+
+            var temporaryPassword = NewTemporaryPassword();
+            var student = new User
+            {
+                Username = regNo,
+                Role = Role.Student,
+                FullName = fullName,
+                Email = email,
+                Phone = phone,
+                DepartmentId = department.Id,
+                PasswordHash = _passwords.Hash(temporaryPassword),
+                MustChangePassword = true,
+                IsActive = true,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+            };
+
+            student.StudentProfile = new StudentProfile
+            {
+                UserId = student.Id,
+                RegNo = regNo,
+                Program = program,
+                Batch = batch,
+                DepartmentId = department.Id,
+                Semester = row.Semester,
+                AdmissionDate = DateOnly.FromDateTime(now),
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+            };
+
+            await _users.AddAsync(student, ct);
+
+            await _notifications.AddAsync(new Notification
+            {
+                UserId = student.Id,
+                Title = "CampusKey account created",
+                Body = $"Welcome to CampusKey, {student.FullName}. Your account is {student.Username}. "
+                    + "Sign in with the temporary password sent to your email or provided by your department and choose a new password.",
+                Type = NotificationType.Approval,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+            }, ct);
+
+            await _audit.AddAsync(new AuditLog
+            {
+                UserId = administrator.Id,
+                Action = "student.created",
+                Entity = nameof(User),
+                EntityId = student.Id.ToString(),
+                IpAddress = ipAddress,
+                UserAgent = userAgent,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+            }, ct);
+
+            createdCount++;
+            var resultIndex = results.Count;
+            results.Add(new BulkImportStudentRowResult(
+                rowNumber,
+                student.FullName,
+                student.Username,
+                student.Email,
+                department.Name,
+                "Created",
+                null,
+                "Student added successfully.",
+                student.Id,
+                temporaryPassword,
+                EmailSent: false));
+
+            createdEntries.Add((resultIndex, student.FullName, email, student.Username, temporaryPassword));
+        }
+
+        if (createdEntries.Count > 0)
+        {
+            await _audit.AddAsync(new AuditLog
+            {
+                UserId = administrator.Id,
+                Action = "student.bulk_imported",
+                Entity = nameof(User),
+                MetadataJson = $"{{\"totalRows\":{request.Students.Count},\"created\":{createdCount},\"duplicates\":{duplicateCount},\"errors\":{errorCount}}}",
+                IpAddress = ipAddress,
+                UserAgent = userAgent,
+                CreatedAtUtc = now,
+                UpdatedAtUtc = now,
+            }, ct);
+
+            await _unitOfWork.SaveChangesAsync(ct);
+
+            if (request.SendEmails)
+            {
+                using var emailBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                emailBudget.CancelAfter(TimeSpan.FromSeconds(15));
+
+                foreach (var entry in createdEntries)
+                {
+                    if (entry.Email is null || emailBudget.IsCancellationRequested)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        var sent = await _email.TrySendAsync(
+                            AccountCredentialsEmail.Create(
+                                entry.FullName,
+                                entry.Email,
+                                entry.Username,
+                                entry.TemporaryPassword),
+                            emailBudget.Token);
+
+                        if (sent)
+                        {
+                            results[entry.ResultIndex] = results[entry.ResultIndex] with { EmailSent = true };
+                        }
+                    }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+
+        return new BulkImportStudentsResult(
+            request.Students.Count,
+            createdCount,
+            duplicateCount,
+            errorCount,
+            results);
+    }
+
     private async Task<User> LoadAdministratorAsync(Guid administratorId, CancellationToken ct)
     {
         var administrator = await _users.GetByIdAsync(administratorId, ct)
@@ -406,6 +760,60 @@ public class StudentAccountService : IStudentAccountService
         }
 
         return "Activated";
+    }
+
+    private static Department? ResolveDepartmentByText(
+        string text,
+        IReadOnlyDictionary<string, Department> byCode,
+        IReadOnlyDictionary<string, Department> byName)
+    {
+        var trimmed = text.Trim();
+        if (byCode.TryGetValue(trimmed, out var matched) || byName.TryGetValue(trimmed, out matched))
+        {
+            return matched;
+        }
+
+        // Handle "Electrical Engineering (EE)" format -> extract code inside (...) and name prefix
+        var openParen = trimmed.LastIndexOf('(');
+        var closeParen = trimmed.LastIndexOf(')');
+        if (openParen >= 0 && closeParen > openParen + 1)
+        {
+            var innerCode = trimmed[(openParen + 1)..closeParen].Trim();
+            if (byCode.TryGetValue(innerCode, out matched))
+            {
+                return matched;
+            }
+
+            var prefixName = trimmed[..openParen].Trim();
+            if (prefixName.Length > 0 && byName.TryGetValue(prefixName, out matched))
+            {
+                return matched;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool MatchesDepartmentText(string text, Department department)
+    {
+        var trimmed = text.Trim();
+        if (string.Equals(trimmed, department.Code, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(trimmed, department.Name, StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        var openParen = trimmed.LastIndexOf('(');
+        var closeParen = trimmed.LastIndexOf(')');
+        if (openParen >= 0 && closeParen > openParen + 1)
+        {
+            var innerCode = trimmed[(openParen + 1)..closeParen].Trim();
+            var prefixName = trimmed[..openParen].Trim();
+            return string.Equals(innerCode, department.Code, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(prefixName, department.Name, StringComparison.OrdinalIgnoreCase);
+        }
+
+        return false;
     }
 
     private static string? Clean(string? value) =>
