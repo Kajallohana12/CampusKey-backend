@@ -986,18 +986,32 @@ public sealed class CardService : ICardService
         return card;
     }
 
-    private static AdminStudentCardPreviewDto MapAdminPreview(
+    private AdminStudentCardPreviewDto MapAdminPreview(
         User student,
         DigitalCard? card,
         CardRequest? pendingRequest,
         bool hasFace,
         DateTime now)
     {
-        var cardStatus = card is not null
-            ? EffectiveStatus(card, now).ToString()
+        var effectiveStatus = card is not null
+            ? EffectiveStatus(card, now)
+            : (CardStatus?)null;
+
+        var cardStatus = effectiveStatus.HasValue
+            ? effectiveStatus.Value.ToString()
             : pendingRequest is not null
                 ? "Pending"
                 : "None";
+
+        string? qrImageDataUrl = null;
+        DateTime? qrExpiresAtUtc = null;
+        if (card is not null && effectiveStatus == CardStatus.Active)
+        {
+            var (token, expiresAt) = CreateToken(card, now);
+            var verifyUrl = $"{_options.NormalizedVerifyBaseUrl}/verify?t={Uri.EscapeDataString(token)}";
+            qrImageDataUrl = _qr.GeneratePngDataUrl(verifyUrl);
+            qrExpiresAtUtc = expiresAt;
+        }
 
         return new AdminStudentCardPreviewDto(
             student.Id,
@@ -1010,7 +1024,9 @@ public sealed class CardService : ICardService
             cardStatus,
             card?.IssuedAtUtc,
             card?.ExpiresAtUtc,
-            hasFace);
+            hasFace,
+            qrImageDataUrl,
+            qrExpiresAtUtc);
     }
 
     private async Task<string> NewCardNumberAsync(DateTime now, CancellationToken ct)

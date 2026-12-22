@@ -74,9 +74,10 @@ public sealed record RejectCardRequest(string Reason);
 public sealed record RevokeCardRequest(string Reason);
 
 /// <summary>
-/// Display-only preview of a student's card for Super Admin or the student's
-/// Department Admin. Deliberately excludes QR tokens, signing secrets, face
-/// embeddings, raw photo file paths, and account credentials.
+/// Admin preview of a student's card for Super Admin or the student's
+/// Department Admin. Includes a live 60-second rotating verification QR image
+/// whenever the student's card is Active, while never exposing signing secrets,
+/// face embeddings, raw photo file paths, or account credentials.
 /// </summary>
 public sealed record AdminStudentCardPreviewDto(
     Guid StudentId,
@@ -89,7 +90,9 @@ public sealed record AdminStudentCardPreviewDto(
     string CardStatus,
     DateTime? IssuedAtUtc,
     DateTime? ExpiresAtUtc,
-    bool HasFaceRegistered);
+    bool HasFaceRegistered,
+    string? QrImageDataUrl = null,
+    DateTime? QrExpiresAtUtc = null);
 
 public sealed record PublicVerifyCardRequest(string? Token);
 

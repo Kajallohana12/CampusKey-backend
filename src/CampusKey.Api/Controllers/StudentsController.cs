@@ -55,7 +55,7 @@ public class StudentsController : ApiControllerBase
         Ok(await _students.ResetCredentialsAsync(
             id, CurrentUserId, ClientIp, ClientUserAgent, ct));
 
-    /// <summary>Display-only admin preview of a student's digital card (never returns QR, secrets, or face data).</summary>
+    /// <summary>Admin preview of a student's digital card, including a live rotating QR when Active (never returns signing secrets or face data).</summary>
     [HttpGet("{id:guid}/card-preview")]
     [Authorize(Policy = Policies.StudentCardManagers)]
     public async Task<ActionResult<AdminStudentCardPreviewDto>> GetCardPreview(
